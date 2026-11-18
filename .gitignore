@@ -1,0 +1,15 @@
+# Сборка Go
+*.exe
+*.test
+*.out
+coverage.*
+/server/server
+
+# Секреты и локальный каталог
+.env
+.env.*
+*.dump
+
+# Служебное
+.DS_Store
+Thumbs.db

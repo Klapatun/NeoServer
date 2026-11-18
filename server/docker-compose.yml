@@ -1,0 +1,67 @@
+# Postgres и MinIO для локальной библиотеки.
+# HTTP-сервер запускается на хосте, вне compose, чтобы его было видно отладчику.
+
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: library
+      POSTGRES_PASSWORD: library
+      POSTGRES_DB: library
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U library -d library"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  # Официальные образы minio/minio и minio/mc с Docker Hub сняты.
+  # pgsty/silo — тот же S3 API, path-style и клиент mc.
+  minio:
+    image: pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: library
+      MINIO_ROOT_PASSWORD: librarysecret
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio-data:/data
+    healthcheck:
+      test: ["CMD", "silo", "healthcheck", "ready"]
+      interval: 3s
+      timeout: 5s
+      retries: 30
+      start_period: 5s
+
+  minio-init:
+    image: pgsty/mc:RELEASE.2026-11-12T00-00-00Z
+    depends_on:
+      - minio
+    restart: "no"
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        ok=0
+        for n in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+          if mc alias set local http://minio:9000 library librarysecret; then
+            ok=1
+            break
+          fi
+          sleep 1
+        done
+        test "$$ok" = 1
+        if mc ls local/library-books >/dev/null 2>&1; then
+          exit 0
+        fi
+        mc mb local/library-books
+
+volumes:
+  postgres-data:
+  minio-data:

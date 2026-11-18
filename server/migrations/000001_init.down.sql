@@ -1,0 +1,4 @@
+DROP TABLE IF EXISTS work_genres;
+DROP TABLE IF EXISTS editions;
+DROP TABLE IF EXISTS works;
+DROP TABLE IF EXISTS revision_seq;
