@@ -18,13 +18,13 @@ type handler struct {
 func New(token string, svc *library.Service) http.Handler {
 	h := &handler{svc: svc}
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /v1/index", h.index)
-	mux.HandleFunc("GET /v1/files/{remote_key}", h.file)
-	mux.HandleFunc("PATCH /v1/works/{remote_id}", h.patch)
-	mux.HandleFunc("POST /v1/works/{remote_id}/read", h.markRead)
-	mux.HandleFunc("POST /v1/works", h.create)
-	mux.HandleFunc("POST /v1/works/{remote_id}/editions", h.addEdition)
-	mux.HandleFunc("DELETE /v1/works/{remote_id}", h.remove)
+	mux.HandleFunc("GET /index", h.index)
+	mux.HandleFunc("GET /files/{remote_key}", h.file)
+	mux.HandleFunc("PATCH /works/{remote_id}", h.patch)
+	mux.HandleFunc("POST /works/{remote_id}/read", h.markRead)
+	mux.HandleFunc("POST /works", h.create)
+	mux.HandleFunc("POST /works/{remote_id}/editions", h.addEdition)
+	mux.HandleFunc("DELETE /works/{remote_id}", h.remove)
 	return &authMiddleware{token: token, next: mux}
 }
 

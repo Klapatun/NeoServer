@@ -13,3 +13,6 @@ coverage.*
 # Служебное
 .DS_Store
 Thumbs.db
+
+# Локальные планы и разбор задач
+/plans/
