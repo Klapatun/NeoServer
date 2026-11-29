@@ -9,6 +9,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"os"
+	"regexp"
 	"strconv"
 	"unicode/utf8"
 
@@ -156,6 +157,7 @@ func readMultipart(r *http.Request, allowMeta bool) (file library.File, meta lib
 		return file, meta, library.ErrBadRequest
 	}
 	sawFile := false
+	seenText := map[string]struct{}{}
 	for {
 		part, perr := mr.NextPart()
 		if perr == io.EOF {
@@ -183,6 +185,11 @@ func readMultipart(r *http.Request, allowMeta bool) (file library.File, meta lib
 				part.Close()
 				return file, meta, library.ErrBadRequest
 			}
+			if _, ok := seenText[name]; ok {
+				part.Close()
+				return file, meta, library.ErrBadRequest
+			}
+			seenText[name] = struct{}{}
 			text, terr := readText(part)
 			part.Close()
 			if terr != nil {
@@ -283,4 +290,131 @@ func removeFile(file library.File) {
 	if file.Path != "" {
 		os.Remove(file.Path)
 	}
+}
+
+var (
+	contentHashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	remoteIDPattern    = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+func readCheck(r *http.Request) ([]library.CheckBook, error) {
+	b, err := io.ReadAll(io.LimitReader(r.Body, 1<<20+1))
+	if err != nil {
+		return nil, library.ErrBadRequest
+	}
+	if int64(len(b)) > 1<<20 {
+		return nil, library.ErrLimitExceeded
+	}
+	if len(bytes.TrimSpace(b)) == 0 {
+		return nil, library.ErrBadRequest
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(b, &root); err != nil || root == nil {
+		return nil, library.ErrBadRequest
+	}
+	msg, ok := root["books"]
+	if !ok || bytes.Equal(bytes.TrimSpace(msg), []byte("null")) {
+		return nil, library.ErrBadRequest
+	}
+	var elems []json.RawMessage
+	if err := json.Unmarshal(msg, &elems); err != nil {
+		return nil, library.ErrBadRequest
+	}
+	if len(elems) > 100 {
+		return nil, library.ErrLimitExceeded
+	}
+	books := make([]library.CheckBook, 0, len(elems))
+	for _, el := range elems {
+		book, err := parseCheckBook(el)
+		if err != nil {
+			return nil, err
+		}
+		books = append(books, book)
+	}
+	return books, nil
+}
+
+func parseCheckBook(el json.RawMessage) (library.CheckBook, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(el, &obj); err != nil || obj == nil {
+		return library.CheckBook{}, library.ErrBadRequest
+	}
+	var book library.CheckBook
+	msg, ok := obj["file_name"]
+	if !ok {
+		return library.CheckBook{}, library.ErrBadRequest
+	}
+	name, isNull, err := jsonString(msg)
+	if err != nil {
+		return library.CheckBook{}, err
+	}
+	if isNull || name == "" {
+		return library.CheckBook{}, library.ErrBadRequest
+	}
+	kind, ok := format.Detect(name)
+	if !ok {
+		return library.CheckBook{}, library.ErrUnknownFormat
+	}
+	book.Format = kind.Format
+
+	msg, ok = obj["content_hash"]
+	if !ok {
+		return library.CheckBook{}, library.ErrBadRequest
+	}
+	hash, isNull, err := jsonString(msg)
+	if err != nil {
+		return library.CheckBook{}, err
+	}
+	if isNull || !contentHashPattern.MatchString(hash) {
+		return library.CheckBook{}, library.ErrBadRequest
+	}
+	book.Hash = hash
+
+	if msg, ok = obj["remote_id"]; ok {
+		id, isNull, err := jsonString(msg)
+		if err != nil {
+			return library.CheckBook{}, err
+		}
+		if !isNull && id != "" {
+			if !remoteIDPattern.MatchString(id) {
+				return library.CheckBook{}, library.ErrBadRequest
+			}
+			book.RemoteID = id
+		}
+	}
+
+	if msg, ok = obj["title"]; ok {
+		title, isNull, err := jsonString(msg)
+		if err != nil {
+			return library.CheckBook{}, err
+		}
+		if !isNull {
+			book.Title = &title
+		}
+	}
+
+	if msg, ok = obj["tmp_id"]; ok {
+		tmp, isNull, err := jsonString(msg)
+		if err != nil {
+			return library.CheckBook{}, err
+		}
+		if !isNull && tmp != "" {
+			if len(tmp) > 128 {
+				return library.CheckBook{}, library.ErrBadRequest
+			}
+			book.TmpID = tmp
+		}
+	}
+	return book, nil
+}
+
+func jsonString(msg json.RawMessage) (string, bool, error) {
+	if bytes.Equal(bytes.TrimSpace(msg), []byte("null")) {
+		return "", true, nil
+	}
+	var s string
+	if err := json.Unmarshal(msg, &s); err != nil {
+		return "", false, library.ErrBadRequest
+	}
+	return s, false, nil
 }

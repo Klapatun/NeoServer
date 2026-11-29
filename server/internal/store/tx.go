@@ -109,18 +109,82 @@ func (t *Tx) SetDeleted(ctx context.Context, id int64, revision int64) error {
 	return err
 }
 
-func (t *Tx) EditionHash(ctx context.Context, workID int64, formatName string) (string, bool, error) {
-	var hash string
-	err := t.tx.QueryRow(ctx, `
-		SELECT content_hash FROM editions WHERE work_id = $1 AND format = $2
-	`, workID, formatName).Scan(&hash)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil
-	}
+func (t *Tx) FindEdition(ctx context.Context, workID int64, formatName string) (EditionRow, bool, error) {
+	return findEdition(ctx, t.tx, workID, formatName)
+}
+
+// LockHashFormat — первый оператор пишущей транзакции POST /works и AddEdition.
+func (t *Tx) LockHashFormat(ctx context.Context, hash, formatName string) error {
+	rows, err := t.tx.Query(ctx, `
+		SELECT pg_advisory_xact_lock(hashtextextended($1 || chr(31) || $2, 0))
+	`, hash, formatName)
 	if err != nil {
-		return "", false, err
+		return err
 	}
-	return hash, true, nil
+	rows.Close()
+	return rows.Err()
+}
+
+// LockCandidates блокирует найденные произведения и перечитывает их.
+// Второй запрос видит коммит, который прошёл, пока первый ждал FOR UPDATE.
+func (t *Tx) LockCandidates(ctx context.Context, hash, formatName string) ([]Candidate, error) {
+	if _, err := listCandidates(ctx, t.tx, hash, formatName, true); err != nil {
+		return nil, err
+	}
+	return listCandidates(ctx, t.tx, hash, formatName, false)
+}
+
+func (t *Tx) ListCandidates(ctx context.Context, hash, formatName string) ([]Candidate, error) {
+	return listCandidates(ctx, t.tx, hash, formatName, false)
+}
+
+func (t *Tx) Undelete(ctx context.Context, id int64, revision int64) error {
+	_, err := t.tx.Exec(ctx, `
+		UPDATE works SET deleted = 0, revision = $1 WHERE id = $2
+	`, revision, id)
+	return err
+}
+
+func (t *Tx) RestoreEdition(ctx context.Context, editionID int64, ext, objectKey string) error {
+	_, err := t.tx.Exec(ctx, `
+		UPDATE editions
+		SET remote_key = 'e' || nextval('editions_id_seq')::text || $2,
+			object_key = $3
+		WHERE id = $1
+	`, editionID, ext, objectKey)
+	return err
+}
+
+func (t *Tx) EditionObjectKeys(ctx context.Context, workID int64) ([]string, error) {
+	rows, err := t.tx.Query(ctx, `
+		SELECT object_key FROM editions
+		WHERE work_id = $1 AND object_key IS NOT NULL
+	`, workID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := []string{}
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+func (t *Tx) ClearEditionKeys(ctx context.Context, workID int64) error {
+	_, err := t.tx.Exec(ctx, `
+		UPDATE editions SET remote_key = NULL, object_key = NULL WHERE work_id = $1
+	`, workID)
+	return err
 }
 
 func (t *Tx) InsertWork(ctx context.Context, revision int64, title, author, publisher, description, series *string) (int64, string, error) {
@@ -131,7 +195,7 @@ func (t *Tx) InsertWork(ctx context.Context, revision int64, title, author, publ
 		INSERT INTO works (
 			id, remote_id, title, author, publisher, description, series, last_read, deleted, revision
 		)
-		SELECT id, 'w' || id::text, $1, $2, $3, $4, $5, NULL, 0, $6
+		SELECT id, gen_random_uuid()::text, $1, $2, $3, $4, $5, NULL, 0, $6
 		FROM nid
 		RETURNING id, remote_id
 	`, title, author, publisher, description, series, revision).Scan(&id, &remoteID)

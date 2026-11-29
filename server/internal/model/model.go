@@ -18,9 +18,11 @@ type Work struct {
 }
 
 // Edition — одно издание. availability и path здесь нет: это состояние устройства.
+// Пустой remote_key в ответ не попадает: файла в хранилище нет.
 type Edition struct {
-	Format      string `json:"format"`
-	RemoteKey   string `json:"remote_key"`
-	SizeBytes   int64  `json:"size_bytes"`
-	ContentHash string `json:"content_hash"`
+	Format      string  `json:"format"`
+	RemoteKey   *string `json:"remote_key,omitempty"`
+	SizeBytes   int64   `json:"size_bytes"`
+	ContentHash string  `json:"content_hash"`
+	ObjectKey   *string `json:"-"`
 }

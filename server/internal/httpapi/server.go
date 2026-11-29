@@ -24,6 +24,7 @@ func New(token string, svc *library.Service) http.Handler {
 	mux.HandleFunc("POST /works/{remote_id}/read", h.markRead)
 	mux.HandleFunc("POST /works", h.create)
 	mux.HandleFunc("POST /works/{remote_id}/editions", h.addEdition)
+	mux.HandleFunc("POST /editions/check", h.check)
 	mux.HandleFunc("DELETE /works/{remote_id}", h.remove)
 	return &authMiddleware{token: token, next: mux}
 }
@@ -82,6 +83,18 @@ type indexBody struct {
 type fileBody struct {
 	URL       string `json:"url"`
 	ExpiresIn int    `json:"expires_in"`
+}
+
+type checkBody struct {
+	Books []checkBookBody `json:"books"`
+}
+
+type checkBookBody struct {
+	TmpID     string  `json:"tmp_id,omitempty"`
+	RemoteID  *string `json:"remote_id,omitempty"`
+	RemoteKey *string `json:"remote_key,omitempty"`
+	Deleted   *bool   `json:"deleted,omitempty"`
+	Status    string  `json:"status"`
 }
 
 func (h *handler) index(w http.ResponseWriter, r *http.Request) {
@@ -147,12 +160,30 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, err)
 		return
 	}
-	work, err := h.svc.Create(r.Context(), meta, file)
+	work, created, err := h.svc.Create(r.Context(), meta, file)
 	if err != nil {
 		writeErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, work)
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, work)
+}
+
+func (h *handler) check(w http.ResponseWriter, r *http.Request) {
+	books, err := readCheck(r)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	hits, err := h.svc.Check(r.Context(), books)
+	if err != nil {
+		writeErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, checkBooksBody(hits))
 }
 
 func (h *handler) addEdition(w http.ResponseWriter, r *http.Request) {
@@ -191,16 +222,41 @@ func writeErr(w http.ResponseWriter, err error) {
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "bad_request"})
 	case errors.Is(err, library.ErrUnknownFormat):
 		writeJSON(w, http.StatusBadRequest, errorBody{Error: "unknown_format"})
+	case errors.Is(err, library.ErrLimitExceeded):
+		writeJSON(w, http.StatusBadRequest, errorBody{Error: "limit_exceeded"})
 	case errors.Is(err, library.ErrNotFound):
 		writeJSON(w, http.StatusNotFound, errorBody{Error: "not_found"})
 	case errors.Is(err, library.ErrDeleted):
 		writeJSON(w, http.StatusConflict, errorBody{Error: "deleted"})
 	case errors.Is(err, library.ErrFormatExists):
 		writeJSON(w, http.StatusConflict, errorBody{Error: "format_exists"})
+	case errors.Is(err, library.ErrAmbiguous):
+		writeJSON(w, http.StatusConflict, errorBody{Error: "ambiguous"})
 	default:
 		log.Printf("request failed: %v", err)
 		writeJSON(w, http.StatusInternalServerError, errorBody{Error: "internal"})
 	}
+}
+
+func checkBooksBody(hits []library.CheckHit) checkBody {
+	books := make([]checkBookBody, len(hits))
+	for i, hit := range hits {
+		item := checkBookBody{
+			TmpID:   hit.TmpID,
+			Status:  hit.Status,
+			Deleted: hit.Deleted,
+		}
+		if hit.RemoteID != "" {
+			id := hit.RemoteID
+			item.RemoteID = &id
+		}
+		if hit.RemoteKey != "" {
+			key := hit.RemoteKey
+			item.RemoteKey = &key
+		}
+		books[i] = item
+	}
+	return checkBody{Books: books}
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

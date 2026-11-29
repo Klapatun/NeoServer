@@ -19,6 +19,8 @@ var (
 	ErrFormatExists  = errors.New("format exists")
 	ErrBadRequest    = errors.New("bad request")
 	ErrUnknownFormat = errors.New("unknown format")
+	ErrAmbiguous     = errors.New("ambiguous")
+	ErrLimitExceeded = errors.New("limit exceeded")
 )
 
 type Text struct {
@@ -152,14 +154,19 @@ func (s *Service) MarkRead(ctx context.Context, remoteID string, lastRead int64)
 
 func (s *Service) Delete(ctx context.Context, remoteID string) (model.Work, error) {
 	var out model.Work
+	var keys []string
 	err := s.store.Run(ctx, func(tx *store.Tx) error {
 		w, err := tx.Lock(ctx, remoteID)
 		if err != nil {
 			return err
 		}
-		// Повторное удаление не двигает ревизию и не трогает издания.
+		// Повторное удаление не двигает ревизию и не ищет объекты: ключей уже нет.
 		if w.Deleted {
 			out, err = tx.Load(ctx, remoteID)
+			return err
+		}
+		keys, err = tx.EditionObjectKeys(ctx, w.ID)
+		if err != nil {
 			return err
 		}
 		rev, err := tx.Bump(ctx)
@@ -169,59 +176,145 @@ func (s *Service) Delete(ctx context.Context, remoteID string) (model.Work, erro
 		if err := tx.SetDeleted(ctx, w.ID, rev); err != nil {
 			return err
 		}
+		if err := tx.ClearEditionKeys(ctx, w.ID); err != nil {
+			return err
+		}
 		out, err = tx.Load(ctx, remoteID)
 		return err
 	})
-	return out, err
-}
-
-func (s *Service) Create(ctx context.Context, meta Meta, file File) (model.Work, error) {
-	if err := bindObjectKey(&file); err != nil {
-		return model.Work{}, err
-	}
-	meta.Genres = normalizeGenres(meta.Genres)
-	uploaded, err := s.ensureObject(ctx, file)
 	if err != nil {
 		return model.Work{}, err
 	}
+	s.removeObjects(keys)
+	return out, nil
+}
+
+func (s *Service) Check(ctx context.Context, books []CheckBook) ([]CheckHit, error) {
+	hits := make([]CheckHit, len(books))
+	if len(books) == 0 {
+		return hits, nil
+	}
+	keys := make([]store.EditionKey, len(books))
+	for i, b := range books {
+		keys[i] = store.EditionKey{Hash: b.Hash, Format: b.Format}
+	}
+	sets, err := s.store.MatchEditions(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	for i, b := range books {
+		d := selectEdition(b.RemoteID, b.Title, toCandidates(sets[i]))
+		hits[i] = CheckHit{
+			TmpID:     b.TmpID,
+			Status:    d.status,
+			RemoteID:  d.remoteID,
+			RemoteKey: d.remoteKey,
+			Deleted:   d.deleted,
+		}
+	}
+	return hits, nil
+}
+
+// Create создаёт произведение или возвращает уже лежащее.
+// created == false — издание с ключом, ответ 200. created == true — новая книга
+// или восстановление издания без ключа, ответ 201.
+func (s *Service) Create(ctx context.Context, meta Meta, file File) (model.Work, bool, error) {
+	if err := bindObjectKey(&file); err != nil {
+		return model.Work{}, false, err
+	}
+	meta.Genres = normalizeGenres(meta.Genres)
+	pre, err := s.store.ListCandidates(ctx, file.Hash, file.Format)
+	if err != nil {
+		return model.Work{}, false, err
+	}
+	if selectEdition("", meta.Title, toCandidates(pre)).status == StatusAmbiguous {
+		return model.Work{}, false, ErrAmbiguous
+	}
+	uploaded, err := s.ensureObject(ctx, file)
+	if err != nil {
+		return model.Work{}, false, err
+	}
 	var out model.Work
+	created := false
 	err = s.store.Run(ctx, func(tx *store.Tx) error {
-		rev, err := tx.Bump(ctx)
+		// Первым — замок по хешу и формату, затем повторная сверка.
+		// Обратный порядок с AddEdition даёт взаимную блокировку.
+		if err := tx.LockHashFormat(ctx, file.Hash, file.Format); err != nil {
+			return err
+		}
+		rows, err := tx.LockCandidates(ctx, file.Hash, file.Format)
 		if err != nil {
 			return err
 		}
-		id, remoteID, err := tx.InsertWork(ctx, rev, meta.Title, meta.Author, meta.Publisher, meta.Description, meta.Series)
-		if err != nil {
+		d := selectEdition("", meta.Title, toCandidates(rows))
+		switch d.status {
+		case StatusAmbiguous:
+			return ErrAmbiguous
+		case StatusFound:
+			if d.deleted != nil && *d.deleted {
+				rev, err := tx.Bump(ctx)
+				if err != nil {
+					return err
+				}
+				if err := tx.Undelete(ctx, d.workID, rev); err != nil {
+					return err
+				}
+				if err := tx.RestoreEdition(ctx, d.editionID, file.Ext, file.ObjectKey); err != nil {
+					return err
+				}
+				created = true
+			}
+			out, err = tx.Load(ctx, d.remoteID)
+			return err
+		default:
+			rev, err := tx.Bump(ctx)
+			if err != nil {
+				return err
+			}
+			id, remoteID, err := tx.InsertWork(ctx, rev, meta.Title, meta.Author, meta.Publisher, meta.Description, meta.Series)
+			if err != nil {
+				return err
+			}
+			if err := tx.ReplaceGenres(ctx, id, meta.Genres); err != nil {
+				return err
+			}
+			if err := tx.InsertEdition(ctx, id, file.Format, file.Ext, file.Size, file.Hash, file.ObjectKey); err != nil {
+				return err
+			}
+			created = true
+			out, err = tx.Load(ctx, remoteID)
 			return err
 		}
-		if err := tx.ReplaceGenres(ctx, id, meta.Genres); err != nil {
-			return err
-		}
-		if err := tx.InsertEdition(ctx, id, file.Format, file.Ext, file.Size, file.Hash, file.ObjectKey); err != nil {
-			return err
-		}
-		out, err = tx.Load(ctx, remoteID)
-		return err
 	})
 	if err != nil {
 		if uploaded {
 			s.removeIfUnused(file)
 		}
-		return model.Work{}, err
+		return model.Work{}, false, err
 	}
-	return out, nil
+	if err := s.ensureStoredObject(ctx, file, out); err != nil {
+		return model.Work{}, false, err
+	}
+	return out, created, nil
 }
 
-// AddEdition добавляет издание. created == false, если тот же формат и тот же хеш уже есть:
-// ответ 200, вторая строка и второй файл не создаются.
+// AddEdition добавляет издание.
+// created == false — тот же формат и хеш, ключ уже есть: ответ 200.
+// created == true — новая строка или файл вернулся в строку без ключа: ответ 201.
 func (s *Service) AddEdition(ctx context.Context, remoteID string, file File) (model.Work, bool, error) {
 	if err := bindObjectKey(&file); err != nil {
 		return model.Work{}, false, err
 	}
+	uploaded, err := s.prepareAddEdition(ctx, remoteID, file)
+	if err != nil {
+		return model.Work{}, false, err
+	}
 	var out model.Work
 	created := false
-	var uploaded bool
-	err := s.store.Run(ctx, func(tx *store.Tx) error {
+	err = s.store.Run(ctx, func(tx *store.Tx) error {
+		if err := tx.LockHashFormat(ctx, file.Hash, file.Format); err != nil {
+			return err
+		}
 		w, err := tx.Lock(ctx, remoteID)
 		if err != nil {
 			return err
@@ -229,20 +322,38 @@ func (s *Service) AddEdition(ctx context.Context, remoteID string, file File) (m
 		if w.Deleted {
 			return ErrDeleted
 		}
-		hash, ok, err := tx.EditionHash(ctx, w.ID, file.Format)
+		ed, ok, err := tx.FindEdition(ctx, w.ID, file.Format)
 		if err != nil {
 			return err
 		}
 		if ok {
-			if hash == file.Hash {
+			if ed.Hash != file.Hash {
+				return ErrFormatExists
+			}
+			if hasRemoteKey(ed.RemoteKey) {
 				out, err = tx.Load(ctx, remoteID)
 				return err
 			}
-			return ErrFormatExists
+			rev, err := tx.Bump(ctx)
+			if err != nil {
+				return err
+			}
+			if err := tx.UpdateTexts(ctx, w.ID, rev, nil); err != nil {
+				return err
+			}
+			if err := tx.RestoreEdition(ctx, ed.ID, file.Ext, file.ObjectKey); err != nil {
+				return err
+			}
+			created = true
+			out, err = tx.Load(ctx, remoteID)
+			return err
 		}
-		uploaded, err = s.ensureObject(ctx, file)
+		rows, err := tx.ListCandidates(ctx, file.Hash, file.Format)
 		if err != nil {
 			return err
+		}
+		if otherHasKeyed(w.RemoteID, w.Title, toCandidates(rows)) {
+			return ErrAmbiguous
 		}
 		rev, err := tx.Bump(ctx)
 		if err != nil {
@@ -264,7 +375,38 @@ func (s *Service) AddEdition(ctx context.Context, remoteID string, file File) (m
 		}
 		return model.Work{}, false, err
 	}
+	if err := s.ensureStoredObject(ctx, file, out); err != nil {
+		return model.Work{}, false, err
+	}
 	return out, created, nil
+}
+
+// prepareAddEdition заливает байты до транзакции. На 404 и 409 объект не кладётся.
+func (s *Service) prepareAddEdition(ctx context.Context, remoteID string, file File) (bool, error) {
+	head, err := s.store.FindWork(ctx, remoteID)
+	if err != nil {
+		return false, err
+	}
+	if head.Deleted {
+		return false, ErrDeleted
+	}
+	ed, ok, err := s.store.FindEdition(ctx, head.ID, file.Format)
+	if err != nil {
+		return false, err
+	}
+	if ok && ed.Hash != file.Hash {
+		return false, ErrFormatExists
+	}
+	if !ok {
+		rows, err := s.store.ListCandidates(ctx, file.Hash, file.Format)
+		if err != nil {
+			return false, err
+		}
+		if otherHasKeyed(head.RemoteID, head.Title, toCandidates(rows)) {
+			return false, ErrAmbiguous
+		}
+	}
+	return s.ensureObject(ctx, file)
 }
 
 func (s *Service) FileURL(ctx context.Context, remoteKey string) (string, int, error) {
@@ -297,20 +439,74 @@ func (s *Service) ensureObject(ctx context.Context, file File) (bool, error) {
 	return true, nil
 }
 
-// removeIfUnused убирает объект, залитый в этом запросе, если строка издания не сохранилась.
-// Чужой объект с тем же хешем не удаляется.
+func toCandidates(rows []store.Candidate) []editionCandidate {
+	out := make([]editionCandidate, len(rows))
+	for i, r := range rows {
+		out[i] = editionCandidate{
+			workID:    r.WorkID,
+			editionID: r.EditionID,
+			remoteID:  r.RemoteID,
+			title:     r.Title,
+			remoteKey: r.RemoteKey,
+		}
+	}
+	return out
+}
+
+// ensureStoredObject повторяет Put, если у отдаваемого издания есть object_key, а объекта нет.
+// Строка каталога при этом не меняется.
+func (s *Service) ensureStoredObject(ctx context.Context, file File, work model.Work) error {
+	for _, ed := range work.Editions {
+		if ed.Format != file.Format || ed.ObjectKey == nil || *ed.ObjectKey == "" {
+			continue
+		}
+		copyFile := file
+		copyFile.ObjectKey = *ed.ObjectKey
+		_, err := s.ensureObject(ctx, copyFile)
+		return err
+	}
+	return nil
+}
+
+// removeIfUnused убирает объект, залитый в этом запросе, если на object_key нет ссылок.
+// Издание без ключа ссылкой не считается: у него object_key пуст.
 func (s *Service) removeIfUnused(file File) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	used, err := s.store.HashUsed(ctx, file.Hash)
+	s.deleteObjectIfUnused(ctx, file.ObjectKey)
+}
+
+// removeObjects стирает объекты после коммита. Соединение пула на это время не держится.
+// Ошибка хранилища пишется в лог и не отменяет пометку deleted.
+func (s *Service) removeObjects(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	seen := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		s.deleteObjectIfUnused(ctx, key)
+	}
+}
+
+func (s *Service) deleteObjectIfUnused(ctx context.Context, objectKey string) {
+	used, err := s.store.ObjectKeyUsed(ctx, objectKey)
 	if err != nil {
-		log.Printf("check object %s: %v", file.ObjectKey, err)
+		log.Printf("check object %s: %v", objectKey, err)
 		return
 	}
 	if used {
 		return
 	}
-	if err := s.objects.Delete(ctx, file.ObjectKey); err != nil {
-		log.Printf("delete object %s: %v", file.ObjectKey, err)
+	if err := s.objects.Delete(ctx, objectKey); err != nil {
+		log.Printf("delete object %s: %v", objectKey, err)
 	}
 }

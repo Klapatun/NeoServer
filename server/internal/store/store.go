@@ -91,18 +91,150 @@ func (s *Store) Run(ctx context.Context, fn func(*Tx) error) error {
 }
 
 func (s *Store) ObjectKey(ctx context.Context, remoteKey string) (string, error) {
-	var key string
+	var key *string
 	err := s.pool.QueryRow(ctx, `SELECT object_key FROM editions WHERE remote_key = $1`, remoteKey).Scan(&key)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", ErrNotFound
 	}
-	return key, err
+	if err != nil {
+		return "", err
+	}
+	if key == nil || *key == "" {
+		return "", ErrNotFound
+	}
+	return *key, nil
 }
 
-func (s *Store) HashUsed(ctx context.Context, hash string) (bool, error) {
+func (s *Store) ObjectKeyUsed(ctx context.Context, objectKey string) (bool, error) {
 	var used bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM editions WHERE content_hash = $1)`, hash).Scan(&used)
+	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM editions WHERE object_key = $1)`, objectKey).Scan(&used)
 	return used, err
+}
+
+// WorkHead — произведение без изданий и жанров, для предварительной сверки.
+type WorkHead struct {
+	ID       int64
+	RemoteID string
+	Title    *string
+	Deleted  bool
+}
+
+// EditionRow — одно издание произведения.
+type EditionRow struct {
+	ID        int64
+	Hash      string
+	RemoteKey *string
+}
+
+// Candidate — издание, совпавшее по хешу и формату, вместе с названием произведения.
+type Candidate struct {
+	WorkID    int64
+	EditionID int64
+	RemoteID  string
+	Title     *string
+	RemoteKey *string
+}
+
+// EditionKey — пара, по которой ищутся кандидаты проверки.
+type EditionKey struct {
+	Hash   string
+	Format string
+}
+
+func (s *Store) FindWork(ctx context.Context, remoteID string) (WorkHead, error) {
+	var head WorkHead
+	var deleted int16
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, remote_id, title, deleted
+		FROM works
+		WHERE remote_id = $1
+	`, remoteID).Scan(&head.ID, &head.RemoteID, &head.Title, &deleted)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return WorkHead{}, ErrNotFound
+	}
+	if err != nil {
+		return WorkHead{}, err
+	}
+	head.Deleted = deleted != 0
+	return head, nil
+}
+
+func (s *Store) FindEdition(ctx context.Context, workID int64, formatName string) (EditionRow, bool, error) {
+	return findEdition(ctx, s.pool, workID, formatName)
+}
+
+func (s *Store) ListCandidates(ctx context.Context, hash, formatName string) ([]Candidate, error) {
+	return listCandidates(ctx, s.pool, hash, formatName, false)
+}
+
+// MatchEditions читает кандидатов в одной транзакции REPEATABLE READ только на чтение.
+func (s *Store) MatchEditions(ctx context.Context, keys []EditionKey) ([][]Candidate, error) {
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	out := make([][]Candidate, len(keys))
+	for i, key := range keys {
+		cands, err := listCandidates(ctx, tx, key.Hash, key.Format, false)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = cands
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func findEdition(ctx context.Context, q queryer, workID int64, formatName string) (EditionRow, bool, error) {
+	var ed EditionRow
+	err := q.QueryRow(ctx, `
+		SELECT id, content_hash, remote_key
+		FROM editions
+		WHERE work_id = $1 AND format = $2
+	`, workID, formatName).Scan(&ed.ID, &ed.Hash, &ed.RemoteKey)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return EditionRow{}, false, nil
+	}
+	if err != nil {
+		return EditionRow{}, false, err
+	}
+	return ed, true, nil
+}
+
+func listCandidates(ctx context.Context, q queryer, hash, formatName string, lock bool) ([]Candidate, error) {
+	sql := `
+		SELECT w.id, w.remote_id, w.title, e.id, e.remote_key
+		FROM editions e
+		JOIN works w ON w.id = e.work_id
+		WHERE e.content_hash = $1 AND e.format = $2
+		ORDER BY w.id, e.id`
+	if lock {
+		sql += ` FOR UPDATE OF w`
+	}
+	rows, err := q.Query(ctx, sql, hash, formatName)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Candidate{}
+	for rows.Next() {
+		var c Candidate
+		if err := rows.Scan(&c.WorkID, &c.RemoteID, &c.Title, &c.EditionID, &c.RemoteKey); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func collectWorks(rows pgx.Rows) ([]model.Work, error) {
@@ -182,7 +314,7 @@ func attachChildren(ctx context.Context, q queryer, works []model.Work) error {
 	grows.Close()
 
 	erows, err := q.Query(ctx, `
-		SELECT work_id, format, remote_key, size_bytes, content_hash
+		SELECT work_id, format, remote_key, size_bytes, content_hash, object_key
 		FROM editions
 		WHERE work_id = ANY($1::bigint[])
 		ORDER BY id
@@ -194,7 +326,7 @@ func attachChildren(ctx context.Context, q queryer, works []model.Work) error {
 	for erows.Next() {
 		var workID int64
 		var ed model.Edition
-		if err := erows.Scan(&workID, &ed.Format, &ed.RemoteKey, &ed.SizeBytes, &ed.ContentHash); err != nil {
+		if err := erows.Scan(&workID, &ed.Format, &ed.RemoteKey, &ed.SizeBytes, &ed.ContentHash, &ed.ObjectKey); err != nil {
 			return err
 		}
 		if i, ok := pos[workID]; ok {
