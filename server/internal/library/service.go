@@ -454,7 +454,8 @@ func toCandidates(rows []store.Candidate) []editionCandidate {
 }
 
 // ensureStoredObject повторяет Put, если у отдаваемого издания есть object_key, а объекта нет.
-// Строка каталога при этом не меняется.
+// Строка каталога при этом не меняется. Exists и Put идут под session-level замком на object_key,
+// уже после коммита: удаление не сотрёт байты, пока этот ответ их ещё проверяет.
 func (s *Service) ensureStoredObject(ctx context.Context, file File, work model.Work) error {
 	for _, ed := range work.Editions {
 		if ed.Format != file.Format || ed.ObjectKey == nil || *ed.ObjectKey == "" {
@@ -462,8 +463,10 @@ func (s *Service) ensureStoredObject(ctx context.Context, file File, work model.
 		}
 		copyFile := file
 		copyFile.ObjectKey = *ed.ObjectKey
-		_, err := s.ensureObject(ctx, copyFile)
-		return err
+		return s.store.WithObjectKeyLock(ctx, copyFile.ObjectKey, func(ctx context.Context, _ *store.ObjectSession) error {
+			_, err := s.ensureObject(ctx, copyFile)
+			return err
+		})
 	}
 	return nil
 }
@@ -476,7 +479,8 @@ func (s *Service) removeIfUnused(file File) {
 	s.deleteObjectIfUnused(ctx, file.ObjectKey)
 }
 
-// removeObjects стирает объекты после коммита. Соединение пула на это время не держится.
+// removeObjects стирает объекты после коммита. Каталожная транзакция к этому моменту закрыта.
+// На время проверки ссылки и DeleteObject удерживается отдельное соединение с замком на object_key.
 // Ошибка хранилища пишется в лог и не отменяет пометку deleted.
 func (s *Service) removeObjects(keys []string) {
 	if len(keys) == 0 {
@@ -497,16 +501,25 @@ func (s *Service) removeObjects(keys []string) {
 	}
 }
 
+// deleteObjectIfUnused стирает объект, если на object_key нет ссылки.
+// Повторное чтение и DeleteObject идут под тем же session-level замком, что и финальный Put.
+// Каталожная транзакция уже завершена: решение принимается заново, а не по снимку до коммита заливки.
 func (s *Service) deleteObjectIfUnused(ctx context.Context, objectKey string) {
-	used, err := s.store.ObjectKeyUsed(ctx, objectKey)
+	err := s.store.WithObjectKeyLock(ctx, objectKey, func(ctx context.Context, session *store.ObjectSession) error {
+		used, err := session.ObjectKeyUsed(ctx)
+		if err != nil {
+			log.Printf("check object %s: %v", objectKey, err)
+			return nil
+		}
+		if used {
+			return nil
+		}
+		if err := s.objects.Delete(ctx, objectKey); err != nil {
+			log.Printf("delete object %s: %v", objectKey, err)
+		}
+		return nil
+	})
 	if err != nil {
-		log.Printf("check object %s: %v", objectKey, err)
-		return
-	}
-	if used {
-		return
-	}
-	if err := s.objects.Delete(ctx, objectKey); err != nil {
-		log.Printf("delete object %s: %v", objectKey, err)
+		log.Printf("lock object %s: %v", objectKey, err)
 	}
 }

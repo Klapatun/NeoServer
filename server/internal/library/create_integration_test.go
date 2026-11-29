@@ -188,21 +188,39 @@ func TestCreateParallelSameBytes(t *testing.T) {
 	meta := Meta{Title: &title}
 
 	var wg sync.WaitGroup
-	errs := make(chan error, 2)
+	type createResult struct {
+		id      string
+		created bool
+		err     error
+	}
+	results := make(chan createResult, 2)
 	for range 2 {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _, err := svc.Create(ctx, meta, file)
-			if err != nil && !errors.Is(err, ErrAmbiguous) {
-				errs <- err
-			}
+			w, created, err := svc.Create(ctx, meta, file)
+			results <- createResult{id: w.RemoteID, created: created, err: err}
 		}()
 	}
 	wg.Wait()
-	close(errs)
-	for err := range errs {
-		t.Fatal(err)
+	close(results)
+	var got []createResult
+	for r := range results {
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		got = append(got, r)
+	}
+	createdN := 0
+	for _, r := range got {
+		if r.created {
+			createdN++
+		}
+	}
+	// Второй вызов с теми же байтами и названием заканчивается без ошибки и с created == false.
+	// 409 ambiguous здесь значит, что повторная сверка под pg_advisory_xact_lock не увидела коммит.
+	if len(got) != 2 || createdN != 1 || got[0].id == "" || got[0].id != got[1].id {
+		t.Fatalf("expected one create and one hit of the same work, got %+v", got)
 	}
 	cands, err := svc.store.ListCandidates(ctx, file.Hash, file.Format)
 	if err != nil {
@@ -219,18 +237,19 @@ func TestCreateParallelSameBytes(t *testing.T) {
 	}
 }
 
-func TestAddEditionAmbiguousAndRestore(t *testing.T) {
+func TestAddEditionAmbiguous(t *testing.T) {
 	svc, ctx := integrationEnv(t)
 	shared := []byte("add edition bytes")
 	epub := tempFile(t, "a.epub", shared)
-	other := tempFile(t, "b.epub", []byte("other work seed"))
+	// Второй формат: свой EPUB с другим хешем остановил бы AddEdition на format_exists
+	// раньше сверки с чужим ключом. ambiguous — когда этого формата у произведения ещё нет.
+	pdf := tempFile(t, "b.pdf", []byte("other work seed"))
 	title := "Дюна"
 
-	w1, _, err := svc.Create(ctx, Meta{Title: &title}, epub)
-	if err != nil {
+	if _, _, err := svc.Create(ctx, Meta{Title: &title}, epub); err != nil {
 		t.Fatal(err)
 	}
-	w2, _, err := svc.Create(ctx, Meta{Title: &title}, other)
+	w2, _, err := svc.Create(ctx, Meta{Title: &title}, pdf)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -239,13 +258,20 @@ func TestAddEditionAmbiguousAndRestore(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 
-	if _, err := svc.Delete(ctx, w1.RemoteID); err != nil {
+	works, err := svc.List(ctx, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	_, created, err := svc.AddEdition(ctx, w2.RemoteID, epub)
-	if err != nil || !created {
-		t.Fatalf("restore via AddEdition: created=%v err=%v", created, err)
+	for _, w := range works {
+		if w.RemoteID != w2.RemoteID {
+			continue
+		}
+		if len(w.Editions) != 1 || w.Editions[0].Format != pdf.Format {
+			t.Fatalf("ambiguous must not add an edition: %+v", w.Editions)
+		}
+		return
 	}
+	t.Fatalf("work %s missing from index", w2.RemoteID)
 }
 
 func TestCheckFoundDeletedAfterDeleteOtherFormat(t *testing.T) {
@@ -322,7 +348,7 @@ func TestCreateSharedObjectSurvivesDelete(t *testing.T) {
 func TestCheckRemoteKeyExtensions(t *testing.T) {
 	svc, ctx := integrationEnv(t)
 	cases := []struct {
-		name string
+		name   string
 		suffix string
 	}{
 		{"page.htm", ".html"},

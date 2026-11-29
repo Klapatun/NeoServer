@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -106,9 +107,75 @@ func (s *Store) ObjectKey(ctx context.Context, remoteKey string) (string, error)
 }
 
 func (s *Store) ObjectKeyUsed(ctx context.Context, objectKey string) (bool, error) {
+	return objectKeyUsed(ctx, s.pool, objectKey)
+}
+
+func objectKeyUsed(ctx context.Context, q queryer, objectKey string) (bool, error) {
 	var used bool
-	err := s.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM editions WHERE object_key = $1)`, objectKey).Scan(&used)
+	err := q.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM editions WHERE object_key = $1)`, objectKey).Scan(&used)
 	return used, err
+}
+
+// ObjectSession — соединение, на котором удерживается session-level замок object_key.
+// Каталожная транзакция к этому моменту уже завершена.
+type ObjectSession struct {
+	conn *pgxpool.Conn
+	key  string
+}
+
+// ObjectKeyUsed читает ссылку на том же соединении, что держит замок.
+// Второй запрос к пулу здесь нельзя: все соединения могут быть заняты такими замками.
+func (o *ObjectSession) ObjectKeyUsed(ctx context.Context) (bool, error) {
+	return objectKeyUsed(ctx, o.conn, o.key)
+}
+
+// WithObjectKeyLock держит session-level advisory lock на object_key на время fn.
+// Замок берётся после каталожной транзакции: пишущий путь под ним делает финальный Put,
+// удаляющий — повторно читает ссылку и вызывает DeleteObject только если её нет.
+// Транзакцию каталога на время S3 не открываем, иначе вместе с заливкой зависли бы
+// замок хеша и FOR UPDATE. Seed 1 отделяет этот замок от pg_advisory_xact_lock по хешу и формату.
+func (s *Store) WithObjectKeyLock(ctx context.Context, objectKey string, fn func(context.Context, *ObjectSession) error) error {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	if err := advisoryLock(ctx, conn, objectKey); err != nil {
+		// Отмена могла оставить замок на сессии. В пул такое соединение не возвращаем.
+		discardConn(conn)
+		return err
+	}
+	defer unlockObjectKey(conn, objectKey)
+	return fn(ctx, &ObjectSession{conn: conn, key: objectKey})
+}
+
+func advisoryLock(ctx context.Context, conn *pgxpool.Conn, objectKey string) error {
+	rows, err := conn.Query(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 1))`, objectKey)
+	if err != nil {
+		return err
+	}
+	rows.Close()
+	return rows.Err()
+}
+
+func unlockObjectKey(conn *pgxpool.Conn, objectKey string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	rows, err := conn.Query(ctx, `SELECT pg_advisory_unlock(hashtextextended($1, 1))`, objectKey)
+	if err != nil {
+		discardConn(conn)
+		return
+	}
+	rows.Close()
+	if rows.Err() != nil {
+		discardConn(conn)
+		return
+	}
+	conn.Release()
+}
+
+func discardConn(conn *pgxpool.Conn) {
+	conn.Conn().Close(context.Background())
+	conn.Release()
 }
 
 // WorkHead — произведение без изданий и жанров, для предварительной сверки.
